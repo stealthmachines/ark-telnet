@@ -22,15 +22,28 @@
  *
  * Plainly: every link here is digital means. The default secret is the rf
  * link's public one ("zchg-rf-link"): anyone running rfOS can read these
- * frames. --secret sets another (both ends the same).
+ * frames. --secret sets another (both ends the same; on rfOS `say key`).
+ * With the public one, telnet listens on this machine only (127.0.0.1);
+ * outsiders are let in only with a secret of your own.
+ *
+ * Visitors are kept apart and kept in bounds (0.2):
+ *   - each visitor's lines carry their own visitor number; rfOS keeps each
+ *     one's exec+ lines and cells apart, and answers go to that visitor only
+ *   - a visitor who leaves sends "exec-", so a program half sent is dropped
+ *   - a line longer than a say frame holds is refused whole, never cut
+ *   - at most --rate lines a second each (a burst of 10); one exec or run
+ *     every --runs seconds each, and one a second across all visitors
+ *   - quiet for --idle seconds (default 900): the visitor is let go
+ *   - at most --per-addr visitors from one address (default 4), 64 in all
  *
  * Every hour, and when a visitor arrives, the links to the project:
  *     https://github.com/stealthmachines/HDGL-Substrate-RF
  *     https://zchg.org/t/stealthmachines-hdgl-substrate-rf-a-whole-computer-from-power-on-to-the-radio/1314/1
  *
  *   ark_telnet [--port N] [--cable IFACE] [--hdgl HOST:PORT]... [--listen-hdgl PORT]
- *              [--secret S]
+ *              [--secret S] [--idle SECS] [--rate N] [--runs SECS] [--per-addr N]
  *   ark_telnet seal <visitor-hex> <line...>   print one sealed frame (hex)
+ *   ark_telnet answer <visitor-hex> <text...> print a world's answer frame (hex)
  *   ark_telnet open <hex>                     open one frame, print its words
  */
 #define _GNU_SOURCE
@@ -64,7 +77,8 @@
 #define KIND_SAY    0x5A
 #define MAX_VIS     64
 #define MAX_PEERS   16
-#define LINE_MAX_   200
+#define LINE_MAX_   (SAY_MAX - 24)       /* 203: "Q hdgl://world %08x " takes 24 */
+#define BURST       10
 
 static const char AD[] =
     "\r\n  The ark: a whole computer from power-on to the radio.\r\n"
@@ -125,9 +139,19 @@ typedef struct {
     int      fd;
     uint32_t id;
     char     line[LINE_MAX_ + 1];
-    int      n, iac;
+    int      n, iac, over;
+    struct in6_addr addr;                   /* where they came from (v4 mapped) */
+    double   tokens, last_run, told;        /* lines in hand, last exec, last warning */
+    time_t   seen;                          /* their last byte */
 } visitor_t;
 static visitor_t vis[MAX_VIS];
+static int    idle_secs = 900, per_addr = 4;
+static double rate = 2.0, run_gap = 3.0, last_run_all = -1e9;
+
+static double now_s(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
 
 static void vsend(visitor_t *v, const char *s) {
     if (v->fd >= 0 && write(v->fd, s, strlen(s)) < 0) { /* closed: poll sees it */ }
@@ -221,6 +245,43 @@ static void frame_in(const uint8_t *f, int len, int via_hdgl, const struct socka
 /* ── telnet ──────────────────────────────────────────────────────────────── */
 static void prompt(visitor_t *v) { vsend(v, "> "); }
 
+/* a visitor leaves (quit, gone, or quiet too long): rfOS drops what they
+   had half sent */
+static void vis_leave(visitor_t *v, const char *why) {
+    if (v->fd < 0) return;
+    if (why) vsend(v, why);
+    to_world(v, "exec-");
+    close(v->fd); v->fd = -1;
+}
+
+/* may this line go to the world now? (a rate each; exec and run spaced) */
+static int vis_may(visitor_t *v, const char *line) {
+    double t = now_s();
+    if (v->tokens < 1) {
+        if (t - v->told > 1) { vsend(v, "\r\n[ark] slow down: that line was not sent\r\n"); v->told = t; }
+        return 0;
+    }
+    int runs = !strncmp(line, "exec ", 5) || !strcmp(line, "exec") || !strcmp(line, "run");
+    if (runs && (t - v->last_run < run_gap || t - last_run_all < 1.0)) {
+        vsend(v, "\r\n[ark] the world is running a program just now: send that line again in a few seconds\r\n");
+        return 0;
+    }
+    v->tokens -= 1;
+    if (runs) { v->last_run = t; last_run_all = t; }
+    return 1;
+}
+static void vis_refill(void) {
+    static double last = 0;
+    double t = now_s();
+    if (last == 0) last = t;
+    for (int i = 0; i < MAX_VIS; i++)
+        if (vis[i].fd >= 0) {
+            vis[i].tokens += (t - last) * rate;
+            if (vis[i].tokens > BURST) vis[i].tokens = BURST;
+        }
+    last = t;
+}
+
 static void vis_byte(visitor_t *v, uint8_t c) {
     if (v->iac) {                           /* IAC: skip the option dialogue */
         if (v->iac == 1 && (c == 251 || c == 252 || c == 253 || c == 254)) { v->iac = 2; return; }
@@ -230,20 +291,25 @@ static void vis_byte(visitor_t *v, uint8_t c) {
     }
     if (c == 255) { v->iac = 1; return; }
     if (c == '\r' || c == '\n') {
-        if (v->n) {
+        if (v->over) {
+            vsend(v, "\r\n[ark] that line was longer than a say frame holds (203 characters), so none of it was sent\r\n");
+            v->n = 0; v->over = 0;
+        } else if (v->n) {
             v->line[v->n] = 0;
             if (!strcmp(v->line, "quit") || !strcmp(v->line, "exit")) {
-                vsend(v, "\r\nThe ark keeps your place. Goodbye.\r\n");
-                close(v->fd); v->fd = -1; return;
+                vis_leave(v, "\r\nThe ark keeps your place. Goodbye.\r\n");
+                return;
             }
-            to_world(v, v->line);
+            if (vis_may(v, v->line)) to_world(v, v->line);
             v->n = 0;
         }
         prompt(v);
         return;
     }
     if (c == 8 || c == 127) { if (v->n) v->n--; return; }
-    if (c >= 32 && c < 127 && v->n < LINE_MAX_) v->line[v->n++] = (char)c;
+    if (c >= 32 && c < 127) {
+        if (v->n < LINE_MAX_) v->line[v->n++] = (char)c; else v->over = 1;
+    }
 }
 
 static uint32_t rnd32(void) {
@@ -254,11 +320,21 @@ static uint32_t rnd32(void) {
     return r;
 }
 
-static void vis_new(int fd) {
+static void vis_new(int fd, const struct in6_addr *from) {
+    int same = 0;
+    for (int i = 0; i < MAX_VIS; i++)
+        if (vis[i].fd >= 0 && !memcmp(&vis[i].addr, from, sizeof *from)) same++;
+    if (same >= per_addr) {
+        const char *m = "The ark has as many visitors from your address as it takes; come back soon.\r\n";
+        if (write(fd, m, strlen(m)) < 0) { }
+        close(fd);
+        return;
+    }
     for (int i = 0; i < MAX_VIS; i++)
         if (vis[i].fd < 0) {
             visitor_t *v = &vis[i];
             memset(v, 0, sizeof *v);
+            v->addr = *from; v->tokens = BURST; v->seen = time(NULL); v->last_run = -1e9;
             v->fd = fd; v->id = rnd32() | 0x80000000u;
             vsend(v, "\r\nWelcome aboard the ark. Up, Down, N, S, E, W; say <words>; quit.\r\n");
             vsend(v, AD);
@@ -305,6 +381,20 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    if (argc >= 3 && !strcmp(argv[1], "answer")) {   /* a world's answer, for tests */
+        char text[SAY_MAX + 1] = "";
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--secret")) { i++; continue; }
+            if (text[0]) strncat(text, " ", sizeof text - strlen(text) - 1);
+            strncat(text, argv[i], sizeof text - strlen(text) - 1);
+        }
+        char words[SAY_MAX + 1];
+        snprintf(words, sizeof words, "A 1/1 hdgl://world %s\n%s\n", argv[2], text);
+        uint8_t f[FRAME_MAX]; int len = say_build(words, f);
+        for (int i = 0; i < len; i++) printf("%02x", f[i]);
+        printf("\n");
+        return 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "open")) {
         uint8_t f[2048]; int len = unhex(argv[2], f, sizeof f);
         char w[SAY_MAX + 1]; uint32_t from;
@@ -317,6 +407,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cable") && i + 1 < argc) cable = argv[++i];
         else if (!strcmp(argv[i], "--listen-hdgl") && i + 1 < argc) hport = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--idle") && i + 1 < argc) idle_secs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--rate") && i + 1 < argc) rate = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--runs") && i + 1 < argc) run_gap = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--per-addr") && i + 1 < argc) per_addr = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hdgl") && i + 1 < argc) {
             char h[128]; snprintf(h, sizeof h, "%s", argv[++i]);
             char *c = strrchr(h, ':');
@@ -354,6 +448,8 @@ int main(int argc, char **argv) {
     int fam6 = ls >= 0;
     if (!fam6) ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1, zero = 0;
+    int pub = !strcmp(secret, "zchg-rf-link");   /* the public secret: this machine only */
+    if (pub && fam6) { close(ls); ls = socket(AF_INET, SOCK_STREAM, 0); fam6 = 0; }
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (fam6) {
         setsockopt(ls, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
@@ -362,13 +458,15 @@ int main(int argc, char **argv) {
         if (bind(ls, (struct sockaddr *)&a, sizeof a)) { perror("telnet port"); return 1; }
     } else {
         struct sockaddr_in a = {0};
-        a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = INADDR_ANY;
+        a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = pub ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
         if (bind(ls, (struct sockaddr *)&a, sizeof a)) { perror("telnet port"); return 1; }
     }
     listen(ls, 16);
-    fprintf(stderr, "ark_telnet: telnet on %d, cable %s, %d hdgl:// peer(s)%s, secret %s\n",
-            port, cable ? cable : "none", npeers, hport ? " (listening)" : "",
-            strcmp(secret, "zchg-rf-link") ? "set" : "the rf link's public one");
+    fprintf(stderr, "ark_telnet: telnet on %d%s, cable %s, %d hdgl:// peer(s)%s, secret %s\n",
+            port, pub ? " (this machine only: --secret lets others in)" : "",
+            cable ? cable : "none", npeers, hport ? " (listening)" : "",
+            pub ? "the rf link's public one" : "set");
 
     time_t next_ad = time(NULL) + 3600;
     for (;;) {
@@ -380,12 +478,27 @@ int main(int argc, char **argv) {
         int base = np;
         for (int i = 0; i < MAX_VIS; i++) p[np++] = (struct pollfd){ vis[i].fd, POLLIN, 0 };
         int t = (int)(next_ad - time(NULL)); if (t < 0) t = 0;
+        if (t > 1) t = 1;                   /* a second at most: idle visitors */
         poll(p, (nfds_t)np, t * 1000);
+        vis_refill();
+        for (int i = 0; i < MAX_VIS; i++)
+            if (vis[i].fd >= 0 && time(NULL) - vis[i].seen >= idle_secs)
+                vis_leave(&vis[i], "\r\n[ark] quiet a long while: the ark lets you go. Come back soon.\r\n");
         if (time(NULL) >= next_ad) {
             for (int i = 0; i < MAX_VIS; i++) if (vis[i].fd >= 0) { vsend(&vis[i], AD); prompt(&vis[i]); }
             next_ad = time(NULL) + 3600;
         }
-        if (p[0].revents & POLLIN) { int fd = accept(ls, NULL, NULL); if (fd >= 0) vis_new(fd); }
+        if (p[0].revents & POLLIN) {
+            struct sockaddr_storage ss; socklen_t sl = sizeof ss;
+            int fd = accept(ls, (struct sockaddr *)&ss, &sl);
+            if (fd >= 0) {
+                struct in6_addr a; memset(&a, 0, sizeof a);
+                if (ss.ss_family == AF_INET6) a = ((struct sockaddr_in6 *)&ss)->sin6_addr;
+                else { a.s6_addr[10] = a.s6_addr[11] = 0xFF;
+                       memcpy(&a.s6_addr[12], &((struct sockaddr_in *)&ss)->sin_addr, 4); }
+                vis_new(fd, &a);
+            }
+        }
         if (ic >= 0 && (p[ic].revents & POLLIN)) {
             uint8_t e[2048]; ssize_t n = recv(cable_fd, e, sizeof e, 0);
             if (n > 17 && e[12] == (ETH_ARK >> 8) && e[13] == (ETH_ARK & 0xFF) && e[14] == KIND_SAY) {
@@ -402,7 +515,8 @@ int main(int argc, char **argv) {
             short r = p[base + i].revents;
             if (vis[i].fd < 0 || !r) continue;
             uint8_t b[512]; ssize_t n = read(vis[i].fd, b, sizeof b);
-            if (n <= 0) { close(vis[i].fd); vis[i].fd = -1; continue; }
+            if (n <= 0) { vis_leave(&vis[i], NULL); continue; }
+            vis[i].seen = time(NULL);
             for (ssize_t k = 0; k < n && vis[i].fd >= 0; k++) vis_byte(&vis[i], b[k]);
         }
     }
